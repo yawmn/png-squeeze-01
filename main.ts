@@ -541,17 +541,22 @@ function encodeZlib9(data: Uint8Array): Uint8Array {
 
 /** Squeeze one decoded image to its smallest PNG. */
 function squeeze(image: DecodedImage): Uint8Array {
-  const { form, data } = screen(image.rgba, image.width, image.height);
+  const screened = screen(image.rgba, image.width, image.height);
+  const { form, data } = screened;
   const small = data.length <= 1_500_000;
+  // The screen's level-6 size over the data length measures how
+  // compressible the filtered data is. Below 2.5% it has long repeated
+  // structure a deep hash chain actually finds (practice i002 +13, i007
+  // +22 points at chain 2048 + all lengths); above it the chains saturate
+  // (practice i003 +3, i006 +0) and the time is better spent elsewhere.
+  const ratio = screened.bytes / data.length;
+  const deep = small || ratio < 0.025;
   const optimal = deflateOptimal(data, {
-    // Chain depth is the wall-time lever: 768 for the large images keeps
-    // the whole set near 40 s locally, well inside the 60 s wall; the
-    // small images can afford the deeper search.
-    chainLimit: small ? 2048 : 768,
+    chainLimit: deep ? 2048 : 768,
     hashBits: 16,
     iterations: 2,
     splitBytes: 65536,
-    allLengths: small,
+    allLengths: deep,
   });
   const zlib = encodeZlib9(data);
   const idat =

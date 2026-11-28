@@ -555,36 +555,6 @@ function bruteFilter(samples: Uint8Array, bpp: number): Uint8Array {
   return raw;
 }
 
-// Per-row fewest-distinct-pairs choice (neighbouring-byte pairs in the
-// filtered row); lowest filter on a tie.
-function pairsFilter(samples: Uint8Array, bpp: number): Uint8Array {
-  const stride = WIDTH * bpp;
-  const raw = new Uint8Array(HEIGHT * (stride + 1));
-  const trial = Array.from({ length: 5 }, () => new Uint8Array(stride));
-  const seen = new Uint32Array(65536);
-  let stamp = 0;
-  for (let y = 0; y < HEIGHT; y++) {
-    const cur = samples.subarray(y * stride, (y + 1) * stride);
-    const prev = y === 0 ? null : samples.subarray((y - 1) * stride, y * stride);
-    const at = y * (stride + 1);
-    let type = 0, best = Infinity;
-    for (let t = 0; t < 5; t++) {
-      filterRow(t, cur, prev, bpp, trial[t]);
-      stamp++;
-      let n = 0;
-      const row = trial[t];
-      for (let i = 1; i < row.length; i++) {
-        const pair = (row[i - 1] << 8) | row[i];
-        if (seen[pair] !== stamp) { seen[pair] = stamp; n++; }
-      }
-      if (n < best) { best = n; type = t; }
-    }
-    raw[at] = type;
-    raw.set(trial[type], at + 1);
-  }
-  return raw;
-}
-
 // ---------------------------------------------------------------------------
 // Screening: each form, each filter choice, weighed by zlib level 6 plus
 // the form's PLTE/tRNS chunk bytes. First on a tie.
@@ -599,21 +569,22 @@ interface Screened {
   bytes: number; // zlib stream bytes + chunk bytes
 }
 
-function screenChoices(form: Form): Screened[] {
+// Phase-1 screening: fixed filters only (palette forms: filter 0 only).
+// The pairs choice and the palette-luminance brute are dropped: pairs data
+// is never encoded (datasets use best-fixed + the winner's brute only) and
+// the palette brute never won on practice (its z6 always trailed filter 0
+// by 500+ bytes). Brute filtering runs in phase 2, only for the channel
+// form and only when it can still win (see encodeInstance).
+function screenFixed(form: Form): Screened[] {
   const out: Screened[] = [];
   const choices: Array<{ name: string; build: () => Uint8Array }> = [];
-  if (form.kind === 'palette-count' || form.kind === 'palette-morton' || form.kind === 'palette-nn') {
+  if (form.kind.startsWith('palette')) {
     choices.push({ name: 'fixed0', build: () => filteredData(form.samples, form.bpp, 0) });
-  } else if (form.kind.startsWith('palette')) {
-    choices.push({ name: 'fixed0', build: () => filteredData(form.samples, form.bpp, 0) });
-    choices.push({ name: 'brute', build: () => bruteFilter(form.samples, form.bpp) });
   } else {
     for (let t = 0; t < 5; t++) {
       const tt = t;
       choices.push({ name: 'fixed' + tt, build: () => filteredData(form.samples, form.bpp, tt) });
     }
-    choices.push({ name: 'pairs', build: () => pairsFilter(form.samples, form.bpp) });
-    choices.push({ name: 'brute', build: () => bruteFilter(form.samples, form.bpp) });
   }
   for (const c of choices) {
     const data = c.build();
@@ -621,6 +592,13 @@ function screenChoices(form: Form): Screened[] {
     out.push({ form, choiceName: c.name, data, bytes: z.length + form.chunkBytes });
   }
   return out;
+}
+
+// Phase-2 screening: the channel form's per-row brute-force filter choice.
+function screenBrute(form: Form): Screened {
+  const data = bruteFilter(form.samples, form.bpp);
+  const z = deflateSync(data, SCREEN);
+  return { form, choiceName: 'brute', data, bytes: z.length + form.chunkBytes };
 }
 
 // ---------------------------------------------------------------------------
@@ -1357,13 +1335,17 @@ function optimalEncode(data: Uint8Array, chainMax: number, maxIter: number, rowS
       const subLit = huffmanLengths(sub.freqLit, 15) ?? FIXED_LIT_LEN_U8.slice();
       const subDist = huffmanLengths(sub.freqDist, 15) ?? dummyDistLen();
       const subBits = blockAnalyticBits(sub, subLit, subDist, rawLen);
-      const t2 = dpParse(data, m, byteStart, byteEnd, floatFromU8(subLit), floatFromU8(subDist), sc, allLengths);
-      const lit2 = huffmanLengths(t2.freqLit, 15) ?? FIXED_LIT_LEN_U8.slice();
-      const dist2 = huffmanLengths(t2.freqDist, 15) ?? dummyDistLen();
-      const bits2 = blockAnalyticBits(t2, lit2, dist2, rawLen);
-      if (bits2 < subBits) cand.push({ tokens: t2, litLen: lit2, distLen: dist2, useFixed: false, useStored: false, byteStart, byteEnd });
-      else cand.push({ tokens: sub, litLen: subLit, distLen: subDist, useFixed: false, useStored: false, byteStart, byteEnd });
-      splitBits += Math.min(subBits, bits2);
+      // v5: no per-block re-parse. Re-parsing each block under its own
+      // Huffman costs bought ~1,100-1,600 bytes on the largest images but
+      // cost a full extra DP pass (~0.5 s each); the sliced global tokens
+      // with per-block Huffman lengths keep most of the split gain for a
+      // fraction of the time. (A small-data-only re-parse was tried: it
+      // recovered 767 bytes for +0.95 s and left only 0.25 s of time
+      // margin, so it was dropped — time margin is noisy, score is not.)
+      // The split still has to beat the unsplit total on actual bits
+      // or it is dropped below.
+      cand.push({ tokens: sub, litLen: subLit, distLen: subDist, useFixed: false, useStored: false, byteStart, byteEnd });
+      splitBits += subBits;
     }
     if (splitBits < (best as { bits: number }).bits) blocks = cand;
   }
@@ -1426,18 +1408,31 @@ function encodeInstance(rgba: Uint8Array): Uint8Array {
   const forms = formsOf(rgba);
   const screened: FormScreen[] = [];
   for (const form of forms) {
-    const all = screenChoices(form);
+    const all = screenFixed(form);
     let best = all[0];
     let bestFixed: Screened | null = null;
-    let brute: Screened | null = null;
     for (const s of all) {
       if (s.bytes < best.bytes) best = s;
-      if (s.choiceName.startsWith('fixed')) {
-        if (bestFixed === null || s.bytes < bestFixed.bytes) bestFixed = s;
-      }
-      if (s.choiceName === 'brute') brute = s;
+      if (bestFixed === null || s.bytes < bestFixed.bytes) bestFixed = s;
     }
-    screened.push({ form, best, bestFixed, brute });
+    screened.push({ form, best, bestFixed, brute: null });
+  }
+  // Phase 2: brute filtering, channel form only, and only when it can
+  // still win — its fixed best within 12% of the global fixed best.
+  // Per-row brute beats the best single filter by at most ~5% on practice
+  // (i004: 111,528 -> 106,259), so a form more than 12% behind on fixed
+  // filters cannot win via brute; skipping its brute changes nothing.
+  // The fixed winner always qualifies, so a skipped form can never be
+  // the final winner. (The palette-luminance brute is dropped outright:
+  // it never won on practice, and its form's best fixed filter already
+  // decides the palette side.)
+  const fixedBest = Math.min(...screened.map((s) => s.best.bytes));
+  for (const fs of screened) {
+    if (fs.form.kind === 'channel' && fs.best.bytes <= fixedBest * 1.12) {
+      const b = screenBrute(fs.form);
+      fs.brute = b;
+      if (b.bytes < fs.best.bytes) fs.best = b;
+    }
   }
   const palette = screened.filter((s) => s.form.kind.startsWith('palette'));
   const channel = screened.find((s) => s.form.kind === 'channel') as FormScreen;
@@ -1466,7 +1461,7 @@ function encodeInstance(rgba: Uint8Array): Uint8Array {
   const settingsFor = (form: Form): { chain: number; iter: number; breakAt: number; reduceExtra: number } => {
     if (sz < 30000) return { chain: 1024, iter: 3, breakAt: 258, reduceExtra: Infinity };
     if (form.kind.startsWith('palette')) return { chain: 512, iter: 3, breakAt: 258, reduceExtra: Infinity };
-    return { chain: 256, iter: 3, breakAt: 200, reduceExtra: 64 };
+    return { chain: 256, iter: 2, breakAt: 128, reduceExtra: 32 };
   };
 
   // Filter candidates (no DP filter: ablation shows it loses to brute on
@@ -1530,7 +1525,7 @@ function fallbackPng(rgba: Uint8Array): Uint8Array {
   const forms = formsOf(rgba);
   let best: Screened | null = null;
   for (const form of forms) {
-    for (const s of screenChoices(form)) {
+    for (const s of screenFixed(form)) {
       if (best === null || s.bytes < best.bytes) best = s;
     }
   }
